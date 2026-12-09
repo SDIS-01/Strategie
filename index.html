@@ -305,7 +305,7 @@ const CONFIG = {
     cible:        ['Cible'],
     observation:  ['Observation'],
     liens:        ['ID_Projet_Action'],
-    avancement:   ['Avancement', 'Taux_Avancement'],
+    // Statut : « Réalisé » et « Abandonné » sont saisis à la main ; sinon « À engager » sans lien, « En cours » dès qu'un projet/action est lié
     statut:       ['Statut', 'Etat_Realisation'],
     dateMaj:      ['Date_Maj', 'Date_MAJ_Avancement']
   },
@@ -370,7 +370,11 @@ function resolveCol(keys, cands){
 const normPrio = v => { const m = String(v || '').toUpperCase().match(/P\s*([123])/); return m ? 'P' + m[1] : ''; };
 const normFac = v => { if (v === true) return 'Oui'; if (v === false) return 'Non';
   const s = norm(v || ''); return s.startsWith('oui') ? 'Oui' : s.startsWith('non') ? 'Non' : ''; };
-const statutAuto = pct => pct >= 100 ? 'Réalisé' : pct > 0 ? 'En cours' : 'À engager';
+const statutAuto = pct => pct >= 100 ? 'Réalisé' : pct > 0 ? 'En cours' : 'À engager';  // projets/actions liés uniquement
+// Statut d'un résultat attendu : Réalisé / Abandonné manuels, sinon déduit de la présence de liens
+const statutManuel = s => { const n = norm(s || ''); return n === 'abandonne' ? 'Abandonné' : n === 'realise' ? 'Réalisé' : ''; };
+const statutCalc = (stocke, nLiens) => statutManuel(stocke) || (nLiens ? 'En cours' : 'À engager');
+const STATS_ST = ['À engager', 'En cours', 'Réalisé'];  // statuts comptés (abandonnés exclus des stats et du PDF)
 function readPct(v){ // accepte 0–1 (format % Grist) ou 0–100
   if (isEmpty(v) || isNaN(Number(v))) return 0;
   const n = Number(v); return clamp(n <= 1 ? n * 100 : n, 0, 100);
@@ -573,9 +577,7 @@ async function load(){
       const refs = []; collectRefs(get('liens', i), refs);
       refs.forEach(r => { if (r.id) refTables.add(r.t || CONFIG.tableProjets); });
       const resultat = String(get('resultat', i) ?? '');
-      const pct = readPct(get('avancement', i));
-      const stRaw = String(get('statut', i) ?? '');
-      const statut = norm(stRaw) === 'abandonne' ? 'Abandonné' : statutAuto(pct);
+      const stRaw = String(get('statut', i) ?? '').trim();
       return {
         id, refs, resultat, code: codeOf(resultat),
         objectif: String(get('objectif', i) ?? '') || 'Sans orientation',
@@ -583,7 +585,7 @@ async function load(){
         priorite: normPrio(get('priorite', i)), facile: normFac(get('facile', i)),
         groupement: String(get('groupement', i) ?? '').trim(),
         t0: get('t0', i), cible: get('cible', i), observation: get('observation', i),
-        pct, statut, statutStocke: stRaw, dateMaj: dateFromGrist(get('dateMaj', i)),
+        statut: '', statutStocke: stRaw, dateMaj: dateFromGrist(get('dateMaj', i)),
         aReformuler: S.pc.aReformuler ? raw[S.pc.aReformuler][i] === true : false,
         aProposer: S.pc.aProposer ? raw[S.pc.aProposer][i] === true : false,
         reformulation: S.pc.reformulation ? String(raw[S.pc.reformulation][i] ?? '').trim() : '',
@@ -602,6 +604,7 @@ async function load(){
         if (!seen.has(item.label)){ seen.add(item.label); r.links.push(item); }
       });
       r.comments = S.obs[r.id] || [];
+      r.statut = statutCalc(r.statutStocke, r.links.length);
     });
     rows.sort((a, b) => natCmp(a.code || '999', b.code || '999') || a.resultat.localeCompare(b.resultat, 'fr'));
     S.rows = rows;
@@ -653,7 +656,7 @@ async function addComment(){
     await grist.docApi.applyUserActions([['AddRecord', CONFIG.tableObs, null, rec]]);
     await loadObservations();
     S.rows.forEach(x => x.comments = S.obs[x.id] || []);
-    // mise à jour du seul fil : les modifications en cours sur l'avancement ne sont pas perdues
+    // mise à jour du seul fil : les modifications en cours dans le formulaire ne sont pas perdues
     $('#thread').innerHTML = threadHtml(r); $('#iCm').value = ''; $('#addCm').disabled = true; $('#cmStatus').textContent = 'Commentaire ajouté.';
   } catch(e){
     $('#cmStatus').textContent = "Échec de l'ajout : " + (e.message || e); $('#addCm').disabled = false;
@@ -668,11 +671,10 @@ function threadHtml(r){
 
 /* ---------- agrégats ---------- */
 function aggregate(rows){
-  const actifs = rows.filter(r => r.statut !== 'Abandonné');
-  let sw = 0, sp = 0;
-  actifs.forEach(r => { sw += 1; sp += r.pct; });
+  // abandonnés exclus : ils ne comptent ni dans le total ni dans le taux
   const byS = {}; STATUTS.forEach(s => byS[s] = 0); rows.forEach(r => byS[r.statut]++);
-  return {n: rows.length, nActifs: actifs.length, taux: sw ? sp / sw : null, byS};
+  const n = rows.length - byS['Abandonné'];
+  return {n, taux: n ? byS['Réalisé'] / n * 100 : null, byS};
 }
 function miniBar(rows){
   const a = aggregate(rows);
@@ -752,23 +754,23 @@ function flagTags(r){
 function renderPilotage(rows){
   const el = $('#v-pilotage');
   if (!rows.length){ el.innerHTML = `<div class="empty">Aucun résultat attendu ne correspond aux filtres. Modifiez ou réinitialisez les filtres.</div>`; return; }
-  const a = aggregate(rows);
-  const lastMaj = rows.reduce((m, r) => r.dateMaj && (!m || r.dateMaj > m) ? r.dateMaj : m, null);
-  const jamais = S.colIds.dateMaj ? rows.filter(r => !r.dateMaj).length : null;
+  const a = aggregate(rows), act = rows.filter(r => r.statut !== 'Abandonné');
+  const lastMaj = act.reduce((m, r) => r.dateMaj && (!m || r.dateMaj > m) ? r.dateMaj : m, null);
 
   let html = `<div class="hero">
-    <div class="big" style="color:${avText(a.taux)}">${pctTxt(a.taux)}<small>de réalisation</small></div>
+    <div class="big" style="color:${avText(a.taux)}">${pctTxt(a.taux)}<small>de résultats réalisés</small></div>
     <div>
       <div class="gauge" role="img" aria-label="Réalisation ${pctTxt(a.taux)}">
         <div class="fill" style="width:${a.taux ?? 0}%;background:${avColor(a.taux)}"></div></div>
-      <div class="stack">${STATUTS.map(st => a.byS[st] ? `<i style="width:${a.byS[st] / a.n * 100}%;background:${ST_COLOR[st]}" title="${st} : ${a.byS[st]}"></i>` : '').join('')}</div>
-      <div class="legend">${STATUTS.map(st => `<span style="--c:${ST_COLOR[st]}">${st} : ${a.byS[st]}</span>`).join('')}</div>
+      <div class="stack">${STATS_ST.map(st => a.byS[st] ? `<i style="width:${a.byS[st] / a.n * 100}%;background:${ST_COLOR[st]}" title="${st} : ${a.byS[st]}"></i>` : '').join('')}</div>
+      <div class="legend">${STATS_ST.map(st => `<span style="--c:${ST_COLOR[st]}">${st} : ${a.byS[st]}</span>`).join('')}</div>
     </div></div>
   <div class="kpis">
-    <div class="kpi"><b>${a.n}</b><span>résultats attendus${a.byS['Abandonné'] ? `, dont ${a.byS['Abandonné']} abandonné${a.byS['Abandonné'] > 1 ? 's' : ''} (exclus du taux)` : ''}</span></div>
+    <div class="kpi"><b>${a.n}</b><span>résultats attendus</span></div>
     <div class="kpi"><b style="color:var(--s-real)">${a.byS['Réalisé']}</b><span>résultat${a.byS['Réalisé'] > 1 ? 's' : ''} réalisé${a.byS['Réalisé'] > 1 ? 's' : ''}</span></div>
-    <div class="kpi"><b>${dFr(lastMaj)}</b><span>dernière mise à jour${jamais ? `, ${jamais} jamais évalué${jamais > 1 ? 's' : ''}` : ''}</span></div>
-    ${hasPc() ? `<div class="kpi"><b>${rows.filter(r => r.aReformuler).length} / ${rows.filter(r => r.aProposer).length}</b><span>à reformuler / à proposer dans le prochain</span></div>` : ''}
+    <div class="kpi"><b>${a.byS['À engager']}</b><span>sans projet ni action lié (à engager)</span></div>
+    <div class="kpi"><b>${dFr(lastMaj)}</b><span>dernière mise à jour</span></div>
+    ${hasPc() ? `<div class="kpi"><b>${act.filter(r => r.aReformuler).length} / ${act.filter(r => r.aProposer).length}</b><span>à reformuler / à proposer dans le prochain</span></div>` : ''}
   </div><div class="panel">`;
 
   const byObj = groupBy(rows, r => r.objectif);
@@ -785,7 +787,7 @@ function renderPilotage(rows){
               ${r.comments.length ? `<span class="tag" title="${esc(r.comments[0].texte.slice(0, 200))}">${r.comments.length} commentaire${r.comments.length > 1 ? 's' : ''}, dernier le ${dFr(r.comments[0].date)}</span>` : ''}
               ${indicText(r) ? `<span>${esc(indicText(r))}</span>` : ''}</div>${r.reformulation ? `<div class="reform">Reformulation proposée : ${esc(r.reformulation)}</div>` : ''}</div>
           ${r.links.length ? `<button class="links-btn" data-links="${r.id}" aria-expanded="${open}">${esc(linksLabel(r))}</button>` : '<span></span>'}
-          <div class="prog" style="--c:${avColor(r.pct, r.statut === 'Abandonné')}">${stBadge(r.statut)}<span class="pb"><i style="width:${r.pct}%"></i></span><b style="color:${avText(r.pct, r.statut === 'Abandonné')}">${pctTxt(r.pct)}</b></div>
+          <div class="prog">${stBadge(r.statut)}</div>
           ${open ? `<ul class="links">${r.links.map(linkItem).join('')}</ul>` : ''}
         </div>`;
       });
@@ -797,10 +799,11 @@ function renderPilotage(rows){
 function groupBy(rows, fn){ const m = new Map(); rows.forEach(r => { const k = fn(r); if (!m.has(k)) m.set(k, []); m.get(k).push(r); }); return m; }
 function renderMatrice(rows){
   const el = $('#v-matrice');
-  const card = r => `<button class="card" data-edit="${r.id}" style="--c:${avColor(r.pct, r.statut === 'Abandonné')}">
+  const card = r => `<button class="card" data-edit="${r.id}" style="--c:${ST_COLOR[r.statut]}">
       <span><strong>${esc(r.code || '—')}</strong> ${esc(r.resultat.replace(/^\s*[\d.]+\s*/, '').slice(0, 90))}${r.resultat.length > 90 ? '…' : ''}
       <small>${esc(r.groupement || 'Groupement non renseigné')}, ${esc(r.statut.toLowerCase())}${r.links.length ? ', ' + esc(linksLabel(r)) : ''}${r.aReformuler ? ', à reformuler' : ''}${r.aProposer ? ', à proposer dans le prochain' : ''}</small></span>
-      <span class="pct" style="color:${avText(r.pct, r.statut === 'Abandonné')}">${pctTxt(r.pct)}</span></button>`;
+      <span></span></button>`;
+  rows = rows.filter(r => r.statut !== 'Abandonné');  // abandonnés absents de la matrice
   let html = `<div class="matrix"><div></div><div class="mhead">Facile à atteindre</div><div class="mhead">Difficile à atteindre</div>`;
   ['P1','P2','P3'].forEach(p => {
     html += `<div class="mrow ${p}">${p}</div>`;
@@ -832,28 +835,28 @@ function renderSaisie(rows){
   if (!rows.some(r => r.id === S.selectedId)) S.selectedId = rows[0].id;
   const r = S.rows.find(x => x.id === S.selectedId);
   const v = x => isEmpty(x) ? '' : esc(x);
-  const canAv = S.colIds.avancement && S.colIds.statut;
+  const canSt = !!S.colIds.statut, man = statutManuel(r.statutStocke);
   const top0 = listTop(el);
   el.innerHTML = `<div class="edit">
-    <div class="panel list">${rows.map(x => `<button class="item" data-select="${x.id}" aria-current="${x.id === r.id}" style="--c:${avText(x.pct, x.statut === 'Abandonné')}">
-      <b>${pctTxt(x.pct)}</b><span>${esc(x.resultat.slice(0, 110))}${x.resultat.length > 110 ? '…' : ''}</span></button>`).join('')}</div>
+    <div class="panel list">${rows.map(x => `<button class="item" data-select="${x.id}" aria-current="${x.id === r.id}" style="--c:${ST_COLOR[x.statut]}" title="${esc(x.statut)}">
+      <b aria-label="${esc(x.statut)}">●</b><span>${esc(x.resultat.slice(0, 110))}${x.resultat.length > 110 ? '…' : ''}</span></button>`).join('')}</div>
     <div class="panel form">
       <h3>${esc(r.resultat)}</h3>
       <div class="ctx">${esc(r.objectif)} › ${esc(r.sousObjectif)}<br>${prioBadge(r.priorite)} ${r.facile ? 'Facile : ' + r.facile.toLowerCase() + ', ' : ''}${esc(r.groupement || 'groupement non renseigné')}</div>
       <fieldset><legend>Qualification</legend>
         <div class="qual">${qualField('priorite', 'Priorité', r.priorite)}${qualField('facile', 'Facile à atteindre', r.facile)}</div>
       </fieldset>
-      <fieldset ${canAv ? '' : 'disabled'}><legend>Réalisation</legend>
-        ${canAv ? '' : '<p class="status">Suivi indisponible : colonnes Avancement et Statut absentes de la table.</p>'}
-        <div class="avc">
-          <input type="range" id="iPr" min="0" max="100" step="5" value="${Math.round(r.pct)}" aria-label="Avancement">
-          <input type="number" id="iPn" min="0" max="100" step="1" value="${Math.round(r.pct)}" aria-label="Avancement en %">
+      <fieldset ${canSt ? '' : 'disabled'}><legend>Statut</legend>
+        ${canSt ? '' : '<p class="status">Suivi indisponible : colonne Statut absente de la table.</p>'}
+        <div class="avc-foot" style="margin-top:0">
+          <div class="seg" role="radiogroup" aria-label="Statut">
+            <label><input type="radio" name="iSt" value="" ${!man ? 'checked' : ''}><span>Automatique</span></label>
+            <label><input type="radio" name="iSt" value="Réalisé" ${man === 'Réalisé' ? 'checked' : ''}><span>Réalisé</span></label>
+            <label><input type="radio" name="iSt" value="Abandonné" ${man === 'Abandonné' ? 'checked' : ''}><span>Abandonné</span></label>
+          </div>
           <span id="stPrev"></span>
         </div>
-        <div class="avc-foot">
-          <label class="check"><input type="checkbox" id="iAb" ${r.statut === 'Abandonné' ? 'checked' : ''}> Abandonné</label>
-          <span class="status">Dernière mise à jour : ${dFr(r.dateMaj)}</span>
-        </div>
+        <p class="status" style="margin:8px 0 0">Automatique : « À engager » tant qu'aucun projet ni action n'est lié, « En cours » dès qu'un lien existe. Les abandonnés sont exclus des statistiques et du PDF. Dernière mise à jour : ${dFr(r.dateMaj)}</p>
       </fieldset>
       <fieldset><legend>Indicateur</legend>
         <div class="grid">
@@ -889,9 +892,7 @@ function renderSaisie(rows){
   S.lnkPick = null;
   lnkWire(); lnkFill();
   const touch = () => { S.dirty = true; validate(); };
-  $('#iPr').addEventListener('input', e => { $('#iPn').value = e.target.value; touch(); });
-  $('#iPn').addEventListener('input', e => { const n = Number(e.target.value); if (!isNaN(n)) $('#iPr').value = clamp(n, 0, 100); touch(); });
-  $('#iAb').addEventListener('change', touch);
+  document.querySelectorAll('input[name="iSt"]').forEach(i => i.addEventListener('change', touch));
   document.querySelectorAll('input[name="q-priorite"],input[name="q-facile"]').forEach(i => i.addEventListener('change', touch));
   ['iT0','iCi'].forEach(id => $('#' + id).addEventListener('input', touch));
   ['iRf','iPp'].forEach(id => { if ($('#' + id)) $('#' + id).addEventListener('change', touch); });
@@ -1007,11 +1008,16 @@ async function lnkApply(key, on){
   // rafraîchissement local, sans toucher aux saisies en cours dans le formulaire
   S.pv = null; S.pvLoading = null; S.lnkPick = null;
   try { await ensurePv(); } catch(e){}
+  try { await syncStatuts([sid + '|' + rid]); } catch(e){ status('Lien enregistré, mais statut non mis à jour : ' + (e.message || e)); }
   const r = S.rows.find(x => x.id === rid), nr = S.pv && S.pv.results.find(x => x.strat.id === sid && x.id === rid);
-  if (r && nr) r.links = nr.projets.map(k => { const q = S.pv.projets.get(k); return q.libre ? {label: q.label} : {label: q.label, pct: q.pct, statut: q.statut}; });
+  if (r && nr){
+    r.links = nr.projets.map(k => { const q = S.pv.projets.get(k); return q.libre ? {label: q.label} : {label: q.label, pct: q.pct, statut: q.statut}; });
+    r.statutStocke = nr.statutStocke; r.statut = statutCalc(r.statutStocke, r.links.length);
+  }
   await loadObservations(); S.rows.forEach(x => x.comments = S.obs[x.id] || []);
   if (S.view === 'saisie' && S.selectedId === rid && $('#lnkBody')){
     lnkRender(); if (r && $('#thread')) $('#thread').innerHTML = threadHtml(r);
+    if ($('#stPrev')) validate();  // aperçu du statut recalculé
     status(`Projet « ${p.label} » ${on ? 'rattaché' : 'détaché'}${S.obsCols ? ', tracé dans Observations' : ''}.`);
   }
 }
@@ -1019,13 +1025,11 @@ async function lnkApply(key, on){
 /* ---------- contrôle et enregistrement ---------- */
 function parseNum(s){ s = s.trim().replace(/\s/g, '').replace(',', '.'); if (!s) return null; const n = Number(s); return isNaN(n) ? NaN : n; }
 function validate(){
-  const pRaw = $('#iPn').value.trim();
-  const f = {pct: pRaw === '' ? 0 : Number(pRaw), ab: $('#iAb').checked,
+  const r = S.rows.find(x => x.id === S.selectedId), stIn = document.querySelector('input[name="iSt"]:checked');
+  const f = {man: stIn ? stIn.value : statutManuel(r.statutStocke),
              t0: parseNum($('#iT0').value), ci: parseNum($('#iCi').value)};
   const err = [], wrn = [];
   const mark = (id, bad) => $('#' + id).classList.toggle('invalid', bad);
-  const pBad = !Number.isInteger(f.pct) || f.pct < 0 || f.pct > 100;
-  mark('iPn', pBad); if (pBad) err.push('Avancement : saisissez un nombre entier entre 0 et 100.');
   mark('iT0', Number.isNaN(f.t0)); if (Number.isNaN(f.t0)) err.push('Valeur T0 : saisissez un nombre.');
   mark('iCi', Number.isNaN(f.ci)); if (Number.isNaN(f.ci)) err.push('Cible : saisissez un nombre.');
   if (f.t0 !== null && f.ci === null) wrn.push('Valeur T0 saisie sans cible.');
@@ -1033,7 +1037,7 @@ function validate(){
   f.pp = $('#iPp') ? $('#iPp').checked : null;
   f.rt = $('#iRt') ? $('#iRt').value.trim() : null;
   if (f.rf && f.rt === '') wrn.push('« À reformuler » coché sans reformulation proposée.');
-  f.statut = f.ab ? 'Abandonné' : statutAuto(pBad ? 0 : f.pct);
+  f.statut = statutCalc(f.man, r.links.length);
   $('#stPrev').innerHTML = stBadge(f.statut);
   $('#msgs').innerHTML = err.map(m => `<li class="err">${esc(m)}</li>`).join('') + wrn.map(m => `<li class="wrn">${esc(m)}</li>`).join('');
   $('#save').disabled = !S.dirty || err.length > 0;
@@ -1053,10 +1057,9 @@ async function save(){
   if (S.pc.aReformuler && f.rf !== null) fields[S.pc.aReformuler] = f.rf;
   if (S.pc.aProposer && f.pp !== null) fields[S.pc.aProposer] = f.pp;
   if (S.pc.reformulation && f.rt !== null) fields[S.pc.reformulation] = f.rt;
-  if (c.avancement && c.statut){
-    fields[c.avancement] = f.pct / 100;
-    fields[c.statut] = f.statut;
-    const changed = Math.round(r.pct) !== f.pct || r.statutStocke !== f.statut;
+  if (c.statut){
+    fields[c.statut] = f.statut;  // statut effectif écrit dans la table (manuel ou déduit des liens)
+    const changed = r.statutStocke !== f.statut;
     if (c.dateMaj && changed){ const d = new Date(); fields[c.dateMaj] = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 1000; }
   }
   $('#save').disabled = true; $('#status').textContent = 'Enregistrement…';
@@ -1078,7 +1081,7 @@ const EXP = {
   stText: {'À engager': '#7a2e24', 'En cours': '#4a3508', 'Réalisé': '#ffffff', 'Abandonné': '#ffffff'},
   stWord: {'À engager': '#b5473a', 'En cours': '#a87522', 'Réalisé': '#4e8b6a', 'Abandonné': '#6b6f76'}  // statut écrit en couleur, sans fond
 };
-const EXP_STATUTS = ['À engager', 'En cours', 'Réalisé', 'Abandonné'];
+const EXP_STATUTS = ['À engager', 'En cours', 'Réalisé'];  // abandonnés exclus du PDF
 const expNil = v => v === null || v === undefined || v === '' || (typeof v === 'number' && isNaN(v));
 const expNum = v => expNil(v) ? '—' : (typeof v === 'number' ? v.toLocaleString('fr-FR') : String(v));
 const expPct = v => v === null || v === undefined ? '—' : Math.round(v) + ' %';
@@ -1108,7 +1111,7 @@ function buildPdf(ctx, jsPDF){
   doc.setFont('helvetica', 'bold'); doc.setFontSize(40); color('setTextColor', EXP.accent);
   color('setTextColor', avText(a.taux)); doc.text(T(expPct(a.taux)), M, 50);
   doc.setFont('helvetica', 'normal'); doc.setFontSize(10); color('setTextColor', EXP.muted);
-  doc.text('de réalisation (hors abandonnés)', M, 57);
+  doc.text('de résultats réalisés', M, 57);
   const bx = 80, bw = W - M - bx;
   color('setFillColor', EXP.track); doc.roundedRect(bx, 40, bw, 6, 3, 3, 'F');
   if (a.taux > 0){ color('setFillColor', avColor(a.taux)); doc.roundedRect(bx, 40, Math.max(bw * a.taux / 100, 6), 6, 3, 3, 'F'); }
@@ -1116,7 +1119,7 @@ function buildPdf(ctx, jsPDF){
   EXP_STATUTS.forEach(s => { const w = a.n ? bw * a.byS[s] / a.n : 0; if (w > 0){ color('setFillColor', EXP.st[s]); doc.rect(x, 50, w, 4, 'F'); x += w; } });
   let lx = bx; doc.setFontSize(9); color('setTextColor', EXP.ink);
   EXP_STATUTS.forEach(s => { color('setFillColor', EXP.st[s]); doc.rect(lx, 57.5, 3, 3, 'F'); const t = T(`${s} : ${a.byS[s]}`); doc.text(t, lx + 4.5, 60.2); lx += doc.getTextWidth(t) + 12; });
-  doc.setFontSize(10); doc.text(T(`${a.n} résultats attendus, dont ${a.byS['Réalisé']} réalisés`), bx, 68);
+  doc.setFontSize(10); doc.text(T(`${a.n} résultats attendus, dont ${a.byS['Réalisé']} réalisés et ${a.byS['À engager']} sans projet ni action lié`), bx, 68);
   doc.setFontSize(8); color('setTextColor', EXP.muted);
   doc.text('Cliquez sur une orientation pour accéder à son détail.', M, 75.5);
   const pageNo = () => doc.internal.getCurrentPageInfo().pageNumber;
@@ -1124,20 +1127,20 @@ function buildPdf(ctx, jsPDF){
 
   doc.autoTable({
     startY: 78, margin: {left: M, right: M},
-    head: [['Orientation', 'Résultats', 'Réalisés', 'En cours', 'À engager', 'Abandonnés', 'Avancement']],
-    body: ctx.byObj.map(o => [T(o.name), o.agg.n, o.agg.byS['Réalisé'], o.agg.byS['En cours'], o.agg.byS['À engager'], o.agg.byS['Abandonné'], T(expPct(o.agg.taux))]),
+    head: [['Orientation', 'Résultats', 'Réalisés', 'En cours', 'À engager', 'Taux de réalisation']],
+    body: ctx.byObj.map(o => [T(o.name), o.agg.n, o.agg.byS['Réalisé'], o.agg.byS['En cours'], o.agg.byS['À engager'], T(expPct(o.agg.taux))]),
     styles: {font: 'helvetica', fontSize: 9, cellPadding: 2.2, textColor: expRgb(EXP.ink), lineColor: expRgb(EXP.line), lineWidth: 0.1},
     headStyles: {fillColor: expRgb(EXP.accentSoft), textColor: expRgb(EXP.accent), fontStyle: 'bold'},
-    columnStyles: {0: {cellWidth: 118}, 1: {halign: 'center'}, 2: {halign: 'center'}, 3: {halign: 'center'}, 4: {halign: 'center'}, 5: {halign: 'center'}, 6: {cellWidth: 55, fontStyle: 'bold'}},
+    columnStyles: {0: {cellWidth: 118}, 1: {halign: 'center'}, 2: {halign: 'center'}, 3: {halign: 'center'}, 4: {halign: 'center'}, 5: {cellWidth: 55, fontStyle: 'bold'}},
     didParseCell: d => { if (d.section !== 'body') return;
       if (d.column.index === 0) d.cell.styles.textColor = expRgb(EXP.accent);
-      if (d.column.index === 6) d.cell.styles.textColor = expRgb(avText(ctx.byObj[d.row.index].agg.taux)); },
+      if (d.column.index === 5) d.cell.styles.textColor = expRgb(avText(ctx.byObj[d.row.index].agg.taux)); },
     didDrawCell: d => {
       if (d.section === 'body'){
         const r = synRows[d.row.index] = synRows[d.row.index] || {page: pageNo(), x: d.cell.x, y: d.cell.y, h: d.cell.height, r: 0};
         r.r = Math.max(r.r, d.cell.x + d.cell.width);
       }
-      if (d.section !== 'body' || d.column.index !== 6) return;
+      if (d.section !== 'body' || d.column.index !== 5) return;
       const t = ctx.byObj[d.row.index].agg.taux || 0, x0 = d.cell.x + 17, w0 = d.cell.width - 20, y0 = d.cell.y + d.cell.height / 2 - 1.2;
       color('setFillColor', EXP.track); doc.roundedRect(x0, y0, w0, 2.4, 1.2, 1.2, 'F');
       if (t > 0){ color('setFillColor', avColor(t)); doc.roundedRect(x0, y0, Math.max(w0 * t / 100, 2.4), 2.4, 1.2, 1.2, 'F'); }
@@ -1155,26 +1158,26 @@ function buildPdf(ctx, jsPDF){
   const body = [];
   ctx.byObj.forEach((o, oi) => {
     headerOf[body.length] = oi;
-    body.push([{content: T(`${o.name}  (${o.agg.n} résultats, ${expPct(o.agg.taux)})`), colSpan: 8,
+    body.push([{content: T(`${o.name}  (${o.agg.n} résultats, ${expPct(o.agg.taux)})`), colSpan: 6,
       styles: {fillColor: expRgb(EXP.accentSoft), textColor: expRgb(EXP.accent), fontStyle: 'bold'}}]);
     o.rows.forEach(r => {
       const ls = r.links.map(l => ({...l, lines: doc.splitTextToSize(T(l.label), LW - 2 * LPAD - LDOT - (l.pct === undefined ? 0 : LRIGHT))}));
       linksOf[body.length] = ls; rowOf[body.length] = r;
-      body.push([T(r.resultat), r.priorite || '-', T(r.groupement || '-'), r.statut, T(expPct(r.pct)), T(expT0(r)),
+      body.push([T(r.resultat), r.priorite || '-', T(r.groupement || '-'), r.statut,
         ls.flatMap(l => l.lines).join('\n'), T(expComTxt(r))]);
     });
   });
   doc.autoTable({
     startY: 21, margin: {left: M, right: M, bottom: 14},
-    head: [['Résultat attendu', 'Prio.', 'Grpt', 'Statut', 'Avct', 'T0 -> cible', 'Projets / actions liés', 'Dernier commentaire']],
+    head: [['Résultat attendu', 'Prio.', 'Grpt', 'Statut', 'Projets / actions liés', 'Dernier commentaire']],
     body,
     styles: {font: 'helvetica', fontSize: 7.5, cellPadding: 1.6, textColor: expRgb(EXP.ink), lineColor: expRgb(EXP.line), lineWidth: 0.1, valign: 'middle'},
     headStyles: {fillColor: expRgb(EXP.accent), textColor: [255, 255, 255], fontStyle: 'bold'},
-    columnStyles: {0: {cellWidth: 66}, 1: {cellWidth: 11, halign: 'center', fontStyle: 'bold'}, 2: {cellWidth: 14}, 3: {cellWidth: 17, halign: 'center', fontStyle: 'bold'},
-                   4: {cellWidth: 12, halign: 'right', fontStyle: 'bold'}, 5: {cellWidth: 22}, 6: {cellWidth: LW}, 7: {cellWidth: 'auto'}},
-    willDrawCell: d => { if (d.section === 'body' && d.column.index === 6 && linksOf[d.row.index]) d.cell.text = []; },
+    columnStyles: {0: {cellWidth: 82}, 1: {cellWidth: 11, halign: 'center', fontStyle: 'bold'}, 2: {cellWidth: 16}, 3: {cellWidth: 17, halign: 'center', fontStyle: 'bold'},
+                   4: {cellWidth: LW}, 5: {cellWidth: 'auto'}},
+    willDrawCell: d => { if (d.section === 'body' && d.column.index === 4 && linksOf[d.row.index]) d.cell.text = []; },
     didDrawCell: d => {
-      const ls = d.section === 'body' && d.column.index === 6 ? linksOf[d.row.index] : null;
+      const ls = d.section === 'body' && d.column.index === 4 ? linksOf[d.row.index] : null;
       if (ls && ls.length){
         const fs = LFS / doc.internal.scaleFactor, lh = fs * doc.getLineHeightFactor();
         const x0 = d.cell.x + LPAD, xr = d.cell.x + d.cell.width - LPAD;
@@ -1207,7 +1210,6 @@ function buildPdf(ctx, jsPDF){
     didParseCell: d => {
       if (d.section !== 'body' || d.row.raw.length === 1) return;
       if (d.column.index === 3 && EXP.stWord[d.cell.raw]) d.cell.styles.textColor = expRgb(EXP.stWord[d.cell.raw]);
-      const rr = rowOf[d.row.index]; if (d.column.index === 4 && rr) d.cell.styles.textColor = expRgb(avText(rr.pct, rr.statut === 'Abandonné'));
       if (d.column.index === 1 && EXP.prio[d.cell.raw]) d.cell.styles.textColor = expRgb(EXP.prio[d.cell.raw]);
     }
   });
@@ -1222,15 +1224,14 @@ function buildPdf(ctx, jsPDF){
     doc.text(T(`${prep.filter(r => r.aReformuler).length} à reformuler, ${prep.filter(r => r.aProposer).length} à proposer dans le prochain`), M, 22);
     doc.autoTable({
       startY: 26, margin: {left: M, right: M, bottom: 14},
-      head: [['Résultat attendu', 'Orientation', 'Statut', 'Avct', 'À reformuler', 'À proposer', 'Reformulation proposée']],
-      body: prep.map(r => [T(r.resultat), T(r.objectif), r.statut, T(expPct(r.pct)), r.aReformuler ? 'Oui' : '', r.aProposer ? 'Oui' : '', T(r.reformulation)]),
+      head: [['Résultat attendu', 'Orientation', 'Statut', 'À reformuler', 'À proposer', 'Reformulation proposée']],
+      body: prep.map(r => [T(r.resultat), T(r.objectif), r.statut, r.aReformuler ? 'Oui' : '', r.aProposer ? 'Oui' : '', T(r.reformulation)]),
       styles: {font: 'helvetica', fontSize: 7.5, cellPadding: 1.6, textColor: expRgb(EXP.ink), lineColor: expRgb(EXP.line), lineWidth: 0.1, valign: 'middle'},
       headStyles: {fillColor: expRgb(EXP.accent), textColor: [255, 255, 255], fontStyle: 'bold'},
-      columnStyles: {0: {cellWidth: 75}, 1: {cellWidth: 45}, 2: {cellWidth: 19, halign: 'center'}, 3: {cellWidth: 12, halign: 'right', fontStyle: 'bold'},
-                     4: {cellWidth: 18, halign: 'center', fontStyle: 'bold'}, 5: {cellWidth: 18, halign: 'center', fontStyle: 'bold'}, 6: {cellWidth: 'auto'}},
+      columnStyles: {0: {cellWidth: 82}, 1: {cellWidth: 50}, 2: {cellWidth: 19, halign: 'center'},
+                     3: {cellWidth: 18, halign: 'center', fontStyle: 'bold'}, 4: {cellWidth: 18, halign: 'center', fontStyle: 'bold'}, 5: {cellWidth: 'auto'}},
       didParseCell: d => {
         if (d.section === 'body' && d.column.index === 2 && EXP.stWord[d.cell.raw]) d.cell.styles.textColor = expRgb(EXP.stWord[d.cell.raw]);
-        if (d.section === 'body' && d.column.index === 3){ const rr = prep[d.row.index]; d.cell.styles.textColor = expRgb(avText(rr.pct, rr.statut === 'Abandonné')); }
       }
     });
   }
@@ -1262,7 +1263,7 @@ const loadScript = url => loaded[url] = loaded[url] || new Promise((ok, ko) => {
   document.head.appendChild(s);
 });
 function exportCtx(){
-  const rows = filtered(), f = [];
+  const rows = filtered().filter(r => r.statut !== 'Abandonné'), f = [];  // abandonnés exclus du PDF
   if (S.prios.size) f.push('priorité ' + [...S.prios].sort().join(', '));
   if (S.grp) f.push('groupement ' + S.grp);
   if (S.obj) f.push('orientation ' + S.obj);
@@ -1353,14 +1354,14 @@ async function loadMeo(){
 }
 async function loadStratRows(s){
   const raw = await grist.docApi.fetchTable(s.id), keys = Object.keys(raw), col = {}, rs = {};
-  for (const k of ['objectif', 'sousObjectif', 'resultat', 'priorite', 'avancement', 'statut', 'liens']) col[k] = resolveCol(keys, CONFIG.cols[k]);
+  for (const k of ['objectif', 'sousObjectif', 'resultat', 'priorite', 'statut', 'dateMaj', 'liens']) col[k] = resolveCol(keys, CONFIG.cols[k]);
   for (const k of ['objectif', 'sousObjectif', 'resultat', 'priorite']) if (col[k]) rs[k] = await refResolver(s.id, col[k]);
   const get = (k, i) => { if (!col[k]) return null; const v = raw[col[k]][i]; return rs[k] ? rs[k](v) : v; };
   return raw.id.map((id, i) => {
     const refs = []; collectRefs(get('liens', i), refs);
-    const resultat = String(get('resultat', i) ?? ''), pct = readPct(get('avancement', i));
-    return {strat: s, id, resultat, code: codeOf(resultat), refs, pct,
-      statut: norm(get('statut', i) ?? '') === 'abandonne' ? 'Abandonné' : statutAuto(pct),
+    const resultat = String(get('resultat', i) ?? '');
+    return {strat: s, id, resultat, code: codeOf(resultat), refs,
+      statutStocke: String(get('statut', i) ?? '').trim(), statut: '', statutCol: col.statut, dateCol: col.dateMaj,
       objectif: String(get('objectif', i) ?? '') || 'Sans orientation', priorite: normPrio(get('priorite', i))};
   });
 }
@@ -1386,11 +1387,28 @@ async function buildPv(){
         }
         keys.add(key);
       }
-      r.projets = [...keys]; keys.forEach(k => projets.get(k).results.push(r)); results.push(r);
+      r.projets = [...keys]; r.statut = statutCalc(r.statutStocke, r.projets.length);
+      keys.forEach(k => projets.get(k).results.push(r)); results.push(r);
     }
   }
   const meo = await loadMeo();
   return {projets, results, errors, meo};
+}
+/* après un rattachement ou un détachement : la colonne Statut passe à « En cours » ou « À engager »
+   selon les liens relus, sauf si le résultat est marqué Réalisé ou Abandonné */
+async function syncStatuts(keys){
+  if (!S.pv) return;
+  const acts = [];
+  new Set(keys).forEach(k => {
+    const [sid, rs] = k.split('|'), r = S.pv.results.find(x => x.strat.id === sid && x.id === +rs);
+    if (!r || !r.statutCol || statutManuel(r.statutStocke)) return;
+    const st = statutCalc('', r.projets.length);
+    if (st === r.statutStocke) return;
+    const f = {[r.statutCol]: st};
+    if (r.dateCol){ const d = new Date(); f[r.dateCol] = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 1000; }
+    acts.push(['UpdateRecord', sid, r.id, f]); r.statutStocke = st; r.statut = st;
+  });
+  if (acts.length) await grist.docApi.applyUserActions(acts);
 }
 function ensurePv(){
   if (S.pv) return Promise.resolve(S.pv);
@@ -1543,6 +1561,8 @@ async function pvSave(auteurForce){
     return false;
   }
   S.pvEdit = null; S.dirty = false; S.pvMsg = msg + ' enregistré' + (obs.length > 1 ? 's' : '') + (S.obsCols ? ', tracé dans Observations.' : '.');
+  S.pv = null; S.pvLoading = null;
+  try { await ensurePv(); await syncStatuts([...E.draft.keys()]); } catch(e){ S.pvMsg += ' Statuts non mis à jour : ' + (e.message || e); }
   await load();
   return true;
 }
@@ -1605,7 +1625,7 @@ function renderProjets(){
     html += `<div class="kpis">
       <div class="kpi"><b>${res.length}</b><span>résultat${res.length > 1 ? 's' : ''} attendu${res.length > 1 ? 's' : ''} servi${res.length > 1 ? 's' : ''}, ${nStrat(res)} stratégie${nStrat(res) > 1 ? 's' : ''}</span></div>
       <div class="kpi"><b>${nP1}</b><span>en priorité P1</span></div>
-      <div class="kpi"><b>${pctTxt(a.taux)}</b><span>réalisation moyenne de ces résultats${a.byS['Abandonné'] ? ', abandonnés exclus' : ''}</span></div></div>
+      <div class="kpi"><b>${pctTxt(a.taux)}</b><span>de ces résultats réalisés${a.byS['Abandonné'] ? ', abandonnés exclus' : ''}</span></div></div>
       <div style="padding:12px"><div class="panel">`;
     for (const s of S.strategies){
       const sRes = res.filter(r => r.strat.id === s.id); if (!sRes.length) continue;
@@ -1618,7 +1638,7 @@ function renderProjets(){
           <button class="pgo" data-goto="${esc(s.id)}|${r.id}" title="Voir dans l'onglet Pilotage"><b>${esc(r.code || '—')}</b>
             <span>${esc(r.resultat.replace(/^\s*[\d.]+\s*/, ''))}</span></button>
           ${prioBadge(r.priorite)}
-          <span class="prog" style="--c:${avColor(r.pct, r.statut === 'Abandonné')}">${stBadge(r.statut)}<span class="pb"><i style="width:${r.pct}%"></i></span><b style="color:${avText(r.pct, r.statut === 'Abandonné')}">${pctTxt(r.pct)}</b></span>
+          <span class="prog">${stBadge(r.statut)}</span>
           ${canDel ? `<button class="pdel" data-detach="${esc(s.id)}|${r.id}" aria-label="Détacher le résultat ${esc(r.code)} de ce projet" title="Détacher de ce projet">×</button>` : '<span></span>'}</div>`; });
       }
     }
