@@ -49,7 +49,13 @@ main{flex:1;overflow:auto;padding:12px}
 .big small{display:block;font-size:13px;font-weight:600;color:var(--muted);margin-top:4px}
 .gauge{position:relative;height:14px;background:var(--track);border-radius:7px}
 .gauge .fill{position:absolute;inset:0 auto 0 0;background:var(--accent);border-radius:7px}
-.stack{display:flex;height:8px;border-radius:4px;overflow:hidden;margin-top:12px;background:var(--track)}
+.stack{display:flex;height:14px;border-radius:7px;overflow:hidden;background:var(--track)}
+.bigs{display:flex;gap:28px;flex-wrap:wrap}
+.big.eng{color:var(--accent)}.big.rea{color:#3d7a57}
+.mini .pb{display:flex}
+.mini .pb i.e{background:var(--s-cours)}.mini .pb i.r{background:var(--s-real)}
+.mini .v{white-space:nowrap;font-size:12px}
+.mini .v .e{color:var(--accent)}.mini .v .r{color:#3d7a57}
 .stack i{display:block}
 .legend{display:flex;flex-wrap:wrap;gap:12px;margin-top:6px;color:var(--muted)}
 .legend span::before{content:"";display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px;background:var(--c)}
@@ -64,7 +70,7 @@ main{flex:1;overflow:auto;padding:12px}
 @media (max-width:950px){.two{grid-template-columns:1fr}}
 .panel{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
 .panel h2{font-size:14px;margin:0;padding:10px 12px;border-bottom:1px solid var(--line)}
-.obj,.sobj{display:grid;grid-template-columns:minmax(0,1fr) 150px;gap:10px;align-items:center;padding:8px 12px}
+.obj,.sobj{display:grid;grid-template-columns:minmax(0,1fr) 210px;gap:10px;align-items:center;padding:8px 12px}
 .obj{background:var(--accent-soft);color:var(--accent);font-weight:700;border-top:1px solid var(--line)}
 .obj:first-child{border-top:0}
 .sobj{background:var(--paper);font-weight:600;color:var(--accent);border-top:1px solid var(--line)}
@@ -307,6 +313,7 @@ const CONFIG = {
     liens:        ['ID_Projet_Action'],
     // Statut : « Réalisé » et « Abandonné » sont saisis à la main ; sinon « À engager » sans lien, « En cours » dès qu'un projet/action est lié
     statut:       ['Statut', 'Etat_Realisation'],
+    statutManuel: ['Statut_manuel'],  // Réalisé / Abandonné saisis à la main ; Statut est alors une formule Grist
     dateMaj:      ['Date_Maj', 'Date_MAJ_Avancement']
   },
   // Table unique d'historique des commentaires (toutes stratégies)
@@ -550,7 +557,7 @@ async function load(){
     const missing = [];
     for (const [k, c] of Object.entries(CONFIG.cols)){
       S.colIds[k] = resolveCol(keys, c);
-      if (!S.colIds[k]) missing.push(k);
+      if (!S.colIds[k] && k !== 'statutManuel') missing.push(k);  // Statut_manuel facultative
     }
     banner.innerHTML = missing.length
       ? `<div class="banner">Colonnes introuvables dans ${esc(S.strat.id)} : ${missing.map(k => esc(CONFIG.cols[k][0])).join(', ')}. Créez-les ou ajustez CONFIG.cols en tête du widget.</div>` : '';
@@ -585,7 +592,7 @@ async function load(){
         priorite: normPrio(get('priorite', i)), facile: normFac(get('facile', i)),
         groupement: String(get('groupement', i) ?? '').trim(),
         t0: get('t0', i), cible: get('cible', i), observation: get('observation', i),
-        statut: '', statutStocke: stRaw, dateMaj: dateFromGrist(get('dateMaj', i)),
+        statut: '', statutStocke: stRaw, manuel: S.colIds.statutManuel ? statutManuel(get('statutManuel', i)) : statutManuel(stRaw), dateMaj: dateFromGrist(get('dateMaj', i)),
         aReformuler: S.pc.aReformuler ? raw[S.pc.aReformuler][i] === true : false,
         aProposer: S.pc.aProposer ? raw[S.pc.aProposer][i] === true : false,
         reformulation: S.pc.reformulation ? String(raw[S.pc.reformulation][i] ?? '').trim() : '',
@@ -604,7 +611,7 @@ async function load(){
         if (!seen.has(item.label)){ seen.add(item.label); r.links.push(item); }
       });
       r.comments = S.obs[r.id] || [];
-      r.statut = statutCalc(r.statutStocke, r.links.length);
+      r.statut = statutCalc(r.manuel, r.links.length);
     });
     rows.sort((a, b) => natCmp(a.code || '999', b.code || '999') || a.resultat.localeCompare(b.resultat, 'fr'));
     S.rows = rows;
@@ -674,11 +681,13 @@ function aggregate(rows){
   // abandonnés exclus : ils ne comptent ni dans le total ni dans le taux
   const byS = {}; STATUTS.forEach(s => byS[s] = 0); rows.forEach(r => byS[r.statut]++);
   const n = rows.length - byS['Abandonné'];
-  return {n, taux: n ? byS['Réalisé'] / n * 100 : null, byS};
+  // taux = réalisation (réalisés / total) ; engage = engagement ((en cours + réalisés) / total)
+  return {n, taux: n ? byS['Réalisé'] / n * 100 : null, engage: n ? (byS['En cours'] + byS['Réalisé']) / n * 100 : null, byS};
 }
 function miniBar(rows){
   const a = aggregate(rows);
-  return `<span class="mini"><span class="pb"><i style="width:${a.taux ?? 0}%;background:${avColor(a.taux)}"></i></span><span style="color:${avText(a.taux)}">${pctTxt(a.taux)}</span></span>`;
+  // barre empilée : réalisé (vert) puis en cours (ambre) ; à droite engagement | réalisation
+  return `<span class="mini" title="Engagement ${pctTxt(a.engage)}, réalisation ${pctTxt(a.taux)}"><span class="pb"><i class="r" style="width:${a.taux ?? 0}%"></i><i class="e" style="width:${(a.engage ?? 0) - (a.taux ?? 0)}%"></i></span><span class="v"><span class="e">${pctTxt(a.engage)}</span> | <span class="r">${pctTxt(a.taux)}</span></span></span>`;
 }
 
 /* ---------- filtres ---------- */
@@ -758,12 +767,12 @@ function renderPilotage(rows){
   const lastMaj = act.reduce((m, r) => r.dateMaj && (!m || r.dateMaj > m) ? r.dateMaj : m, null);
 
   let html = `<div class="hero">
-    <div class="big" style="color:${avText(a.taux)}">${pctTxt(a.taux)}<small>de résultats réalisés</small></div>
+    <div class="bigs">
+      <div class="big eng">${pctTxt(a.engage)}<small>engagés (en cours ou réalisés)</small></div>
+      <div class="big rea">${pctTxt(a.taux)}<small>réalisés</small></div></div>
     <div>
-      <div class="gauge" role="img" aria-label="Réalisation ${pctTxt(a.taux)}">
-        <div class="fill" style="width:${a.taux ?? 0}%;background:${avColor(a.taux)}"></div></div>
-      <div class="stack">${STATS_ST.map(st => a.byS[st] ? `<i style="width:${a.byS[st] / a.n * 100}%;background:${ST_COLOR[st]}" title="${st} : ${a.byS[st]}"></i>` : '').join('')}</div>
-      <div class="legend">${STATS_ST.map(st => `<span style="--c:${ST_COLOR[st]}">${st} : ${a.byS[st]}</span>`).join('')}</div>
+      <div class="stack" role="img" aria-label="Réalisés ${a.byS['Réalisé']}, en cours ${a.byS['En cours']}, à engager ${a.byS['À engager']}">${[...STATS_ST].reverse().map(st => a.byS[st] ? `<i style="width:${a.byS[st] / a.n * 100}%;background:${ST_COLOR[st]}" title="${st} : ${a.byS[st]}"></i>` : '').join('')}</div>
+      <div class="legend">${[...STATS_ST].reverse().map(st => `<span style="--c:${ST_COLOR[st]}">${st} : ${a.byS[st]}</span>`).join('')}</div>
     </div></div>
   <div class="kpis">
     <div class="kpi"><b>${a.n}</b><span>résultats attendus</span></div>
@@ -771,7 +780,7 @@ function renderPilotage(rows){
     <div class="kpi"><b>${a.byS['À engager']}</b><span>sans projet ni action lié (à engager)</span></div>
     <div class="kpi"><b>${dFr(lastMaj)}</b><span>dernière mise à jour</span></div>
     ${hasPc() ? `<div class="kpi"><b>${act.filter(r => r.aReformuler).length} / ${act.filter(r => r.aProposer).length}</b><span>à reformuler / à proposer dans le prochain</span></div>` : ''}
-  </div><div class="panel">`;
+  </div><div class="panel"><h2>Par orientation : <span style="color:var(--accent)">engagement</span> | <span style="color:#3d7a57">réalisation</span></h2>`;
 
   const byObj = groupBy(rows, r => r.objectif);
   for (const [obj, oRows] of byObj){
@@ -835,7 +844,7 @@ function renderSaisie(rows){
   if (!rows.some(r => r.id === S.selectedId)) S.selectedId = rows[0].id;
   const r = S.rows.find(x => x.id === S.selectedId);
   const v = x => isEmpty(x) ? '' : esc(x);
-  const canSt = !!S.colIds.statut, man = statutManuel(r.statutStocke);
+  const canSt = !!(S.colIds.statutManuel || S.colIds.statut), man = r.manuel;
   const top0 = listTop(el);
   el.innerHTML = `<div class="edit">
     <div class="panel list">${rows.map(x => `<button class="item" data-select="${x.id}" aria-current="${x.id === r.id}" style="--c:${ST_COLOR[x.statut]}" title="${esc(x.statut)}">
@@ -1012,7 +1021,7 @@ async function lnkApply(key, on){
   const r = S.rows.find(x => x.id === rid), nr = S.pv && S.pv.results.find(x => x.strat.id === sid && x.id === rid);
   if (r && nr){
     r.links = nr.projets.map(k => { const q = S.pv.projets.get(k); return q.libre ? {label: q.label} : {label: q.label, pct: q.pct, statut: q.statut}; });
-    r.statutStocke = nr.statutStocke; r.statut = statutCalc(r.statutStocke, r.links.length);
+    r.statutStocke = nr.statutStocke; r.statut = statutCalc(r.manuel, r.links.length);
   }
   await loadObservations(); S.rows.forEach(x => x.comments = S.obs[x.id] || []);
   if (S.view === 'saisie' && S.selectedId === rid && $('#lnkBody')){
@@ -1026,7 +1035,7 @@ async function lnkApply(key, on){
 function parseNum(s){ s = s.trim().replace(/\s/g, '').replace(',', '.'); if (!s) return null; const n = Number(s); return isNaN(n) ? NaN : n; }
 function validate(){
   const r = S.rows.find(x => x.id === S.selectedId), stIn = document.querySelector('input[name="iSt"]:checked');
-  const f = {man: stIn ? stIn.value : statutManuel(r.statutStocke),
+  const f = {man: stIn ? stIn.value : r.manuel,
              t0: parseNum($('#iT0').value), ci: parseNum($('#iCi').value)};
   const err = [], wrn = [];
   const mark = (id, bad) => $('#' + id).classList.toggle('invalid', bad);
@@ -1057,9 +1066,15 @@ async function save(){
   if (S.pc.aReformuler && f.rf !== null) fields[S.pc.aReformuler] = f.rf;
   if (S.pc.aProposer && f.pp !== null) fields[S.pc.aProposer] = f.pp;
   if (S.pc.reformulation && f.rt !== null) fields[S.pc.reformulation] = f.rt;
-  if (c.statut){
-    fields[c.statut] = f.statut;  // statut effectif écrit dans la table (manuel ou déduit des liens)
-    const changed = r.statutStocke !== f.statut;
+  let changed = false;
+  if (c.statutManuel){  // Statut est une formule : seule la saisie manuelle est écrite
+    fields[c.statutManuel] = f.man || null;
+    changed = r.manuel !== f.man;
+  } else if (c.statut){  // sans Statut_manuel : statut effectif écrit dans Statut
+    fields[c.statut] = f.statut;
+    changed = r.statutStocke !== f.statut;
+  }
+  {
     if (c.dateMaj && changed){ const d = new Date(); fields[c.dateMaj] = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 1000; }
   }
   $('#save').disabled = true; $('#status').textContent = 'Enregistrement…';
@@ -1079,6 +1094,7 @@ const EXP = {
   prio: {P1: '#b5473a', P2: '#a87522', P3: '#5e7a8c'}, prioSoft: {P1: '#f6e3df', P2: '#f7edd9', P3: '#e6edf1'},
   st: {'À engager': '#f1bcb4', 'En cours': '#d9a441', 'Réalisé': '#4e8b6a', 'Abandonné': '#6b6f76'},
   stText: {'À engager': '#7a2e24', 'En cours': '#4a3508', 'Réalisé': '#ffffff', 'Abandonné': '#ffffff'},
+  rea: '#3d7a57',  // couleur du taux de réalisation
   stWord: {'À engager': '#b5473a', 'En cours': '#a87522', 'Réalisé': '#4e8b6a', 'Abandonné': '#6b6f76'}  // statut écrit en couleur, sans fond
 };
 const EXP_STATUTS = ['À engager', 'En cours', 'Réalisé'];  // abandonnés exclus du PDF
@@ -1108,17 +1124,19 @@ function buildPdf(ctx, jsPDF){
   doc.text(T(`${ctx.strat.label} - état de réalisation`), M, 20);
   doc.setFont('helvetica', 'normal'); doc.setFontSize(10); color('setTextColor', EXP.muted);
   doc.text(T(`Situation au ${expDate(ctx.date)} - ${ctx.filtres}`), M, 27);
-  doc.setFont('helvetica', 'bold'); doc.setFontSize(40); color('setTextColor', EXP.accent);
-  color('setTextColor', avText(a.taux)); doc.text(T(expPct(a.taux)), M, 50);
-  doc.setFont('helvetica', 'normal'); doc.setFontSize(10); color('setTextColor', EXP.muted);
-  doc.text('de résultats réalisés', M, 57);
-  const bx = 80, bw = W - M - bx;
-  color('setFillColor', EXP.track); doc.roundedRect(bx, 40, bw, 6, 3, 3, 'F');
-  if (a.taux > 0){ color('setFillColor', avColor(a.taux)); doc.roundedRect(bx, 40, Math.max(bw * a.taux / 100, 6), 6, 3, 3, 'F'); }
+  // deux indicateurs : engagement et réalisation
+  doc.setFont('helvetica', 'bold'); doc.setFontSize(26);
+  color('setTextColor', EXP.accent); doc.text(T(expPct(a.engage)), M, 48);
+  color('setTextColor', EXP.rea); doc.text(T(expPct(a.taux)), M + 34, 48);
+  doc.setFont('helvetica', 'normal'); doc.setFontSize(8.5); color('setTextColor', EXP.muted);
+  doc.text('engagés', M, 54); doc.text('réalisés', M + 34, 54);
+  doc.setFontSize(7); doc.text('(en cours ou réalisés)', M, 58);
+  const bx = 86, bw = W - M - bx, ORD = [...EXP_STATUTS].reverse();  // Réalisé, En cours, À engager
+  color('setFillColor', EXP.track); doc.rect(bx, 41, bw, 6, 'F');
   let x = bx;
-  EXP_STATUTS.forEach(s => { const w = a.n ? bw * a.byS[s] / a.n : 0; if (w > 0){ color('setFillColor', EXP.st[s]); doc.rect(x, 50, w, 4, 'F'); x += w; } });
+  ORD.forEach(s => { const w = a.n ? bw * a.byS[s] / a.n : 0; if (w > 0){ color('setFillColor', EXP.st[s]); doc.rect(x, 41, w, 6, 'F'); x += w; } });
   let lx = bx; doc.setFontSize(9); color('setTextColor', EXP.ink);
-  EXP_STATUTS.forEach(s => { color('setFillColor', EXP.st[s]); doc.rect(lx, 57.5, 3, 3, 'F'); const t = T(`${s} : ${a.byS[s]}`); doc.text(t, lx + 4.5, 60.2); lx += doc.getTextWidth(t) + 12; });
+  ORD.forEach(s => { color('setFillColor', EXP.st[s]); doc.rect(lx, 57.5, 3, 3, 'F'); const t = T(`${s} : ${a.byS[s]}`); doc.text(t, lx + 4.5, 60.2); lx += doc.getTextWidth(t) + 12; });
   doc.setFontSize(10); doc.text(T(`${a.n} résultats attendus, dont ${a.byS['Réalisé']} réalisés et ${a.byS['À engager']} sans projet ni action lié`), bx, 68);
   doc.setFontSize(8); color('setTextColor', EXP.muted);
   doc.text('Cliquez sur une orientation pour accéder à son détail.', M, 75.5);
@@ -1127,23 +1145,27 @@ function buildPdf(ctx, jsPDF){
 
   doc.autoTable({
     startY: 78, margin: {left: M, right: M},
-    head: [['Orientation', 'Résultats', 'Réalisés', 'En cours', 'À engager', 'Taux de réalisation']],
-    body: ctx.byObj.map(o => [T(o.name), o.agg.n, o.agg.byS['Réalisé'], o.agg.byS['En cours'], o.agg.byS['À engager'], T(expPct(o.agg.taux))]),
+    head: [['Orientation', 'Résultats', 'Réalisés', 'En cours', 'À engager', 'Engagement', 'Réalisation']],
+    body: ctx.byObj.map(o => [T(o.name), o.agg.n, o.agg.byS['Réalisé'], o.agg.byS['En cours'], o.agg.byS['À engager'], T(expPct(o.agg.engage)), T(expPct(o.agg.taux))]),
     styles: {font: 'helvetica', fontSize: 9, cellPadding: 2.2, textColor: expRgb(EXP.ink), lineColor: expRgb(EXP.line), lineWidth: 0.1},
     headStyles: {fillColor: expRgb(EXP.accentSoft), textColor: expRgb(EXP.accent), fontStyle: 'bold'},
-    columnStyles: {0: {cellWidth: 118}, 1: {halign: 'center'}, 2: {halign: 'center'}, 3: {halign: 'center'}, 4: {halign: 'center'}, 5: {cellWidth: 55, fontStyle: 'bold'}},
+    columnStyles: {0: {cellWidth: 100}, 1: {halign: 'center'}, 2: {halign: 'center'}, 3: {halign: 'center'}, 4: {halign: 'center'}, 5: {cellWidth: 26, halign: 'center', fontStyle: 'bold'}, 6: {cellWidth: 55, fontStyle: 'bold'}},
     didParseCell: d => { if (d.section !== 'body') return;
       if (d.column.index === 0) d.cell.styles.textColor = expRgb(EXP.accent);
-      if (d.column.index === 5) d.cell.styles.textColor = expRgb(avText(ctx.byObj[d.row.index].agg.taux)); },
+      if (d.column.index === 5) d.cell.styles.textColor = expRgb(EXP.accent);
+      if (d.column.index === 6) d.cell.styles.textColor = expRgb(EXP.rea); },
     didDrawCell: d => {
       if (d.section === 'body'){
         const r = synRows[d.row.index] = synRows[d.row.index] || {page: pageNo(), x: d.cell.x, y: d.cell.y, h: d.cell.height, r: 0};
         r.r = Math.max(r.r, d.cell.x + d.cell.width);
       }
-      if (d.section !== 'body' || d.column.index !== 5) return;
-      const t = ctx.byObj[d.row.index].agg.taux || 0, x0 = d.cell.x + 17, w0 = d.cell.width - 20, y0 = d.cell.y + d.cell.height / 2 - 1.2;
-      color('setFillColor', EXP.track); doc.roundedRect(x0, y0, w0, 2.4, 1.2, 1.2, 'F');
-      if (t > 0){ color('setFillColor', avColor(t)); doc.roundedRect(x0, y0, Math.max(w0 * t / 100, 2.4), 2.4, 1.2, 1.2, 'F'); }
+      if (d.section !== 'body' || d.column.index !== 6) return;
+      // barre empilée : réalisé (vert) puis en cours (ambre)
+      const g = ctx.byObj[d.row.index].agg, t = g.taux || 0, e = g.engage || 0;
+      const x0 = d.cell.x + 17, w0 = d.cell.width - 20, y0 = d.cell.y + d.cell.height / 2 - 1.2;
+      color('setFillColor', EXP.track); doc.rect(x0, y0, w0, 2.4, 'F');
+      if (t > 0){ color('setFillColor', EXP.st['Réalisé']); doc.rect(x0, y0, w0 * t / 100, 2.4, 'F'); }
+      if (e > t){ color('setFillColor', EXP.st['En cours']); doc.rect(x0 + w0 * t / 100, y0, w0 * (e - t) / 100, 2.4, 'F'); }
     }
   });
 
@@ -1158,7 +1180,7 @@ function buildPdf(ctx, jsPDF){
   const body = [];
   ctx.byObj.forEach((o, oi) => {
     headerOf[body.length] = oi;
-    body.push([{content: T(`${o.name}  (${o.agg.n} résultats, ${expPct(o.agg.taux)})`), colSpan: 6,
+    body.push([{content: T(`${o.name}  (${o.agg.n} résultats, engagement ${expPct(o.agg.engage)}, réalisation ${expPct(o.agg.taux)})`), colSpan: 6,
       styles: {fillColor: expRgb(EXP.accentSoft), textColor: expRgb(EXP.accent), fontStyle: 'bold'}}]);
     o.rows.forEach(r => {
       const ls = r.links.map(l => ({...l, lines: doc.splitTextToSize(T(l.label), LW - 2 * LPAD - LDOT - (l.pct === undefined ? 0 : LRIGHT))}));
@@ -1354,14 +1376,16 @@ async function loadMeo(){
 }
 async function loadStratRows(s){
   const raw = await grist.docApi.fetchTable(s.id), keys = Object.keys(raw), col = {}, rs = {};
-  for (const k of ['objectif', 'sousObjectif', 'resultat', 'priorite', 'statut', 'dateMaj', 'liens']) col[k] = resolveCol(keys, CONFIG.cols[k]);
+  for (const k of ['objectif', 'sousObjectif', 'resultat', 'priorite', 'statut', 'statutManuel', 'dateMaj', 'liens']) col[k] = resolveCol(keys, CONFIG.cols[k]);
   for (const k of ['objectif', 'sousObjectif', 'resultat', 'priorite']) if (col[k]) rs[k] = await refResolver(s.id, col[k]);
   const get = (k, i) => { if (!col[k]) return null; const v = raw[col[k]][i]; return rs[k] ? rs[k](v) : v; };
   return raw.id.map((id, i) => {
     const refs = []; collectRefs(get('liens', i), refs);
     const resultat = String(get('resultat', i) ?? '');
     return {strat: s, id, resultat, code: codeOf(resultat), refs,
-      statutStocke: String(get('statut', i) ?? '').trim(), statut: '', statutCol: col.statut, dateCol: col.dateMaj,
+      statutStocke: String(get('statut', i) ?? '').trim(), statut: '', dateCol: col.dateMaj,
+      manuel: col.statutManuel ? statutManuel(get('statutManuel', i)) : statutManuel(get('statut', i)),
+      statutCol: col.statutManuel ? null : col.statut,  // avec Statut_manuel, la formule Grist tient Statut à jour
       objectif: String(get('objectif', i) ?? '') || 'Sans orientation', priorite: normPrio(get('priorite', i))};
   });
 }
@@ -1387,7 +1411,7 @@ async function buildPv(){
         }
         keys.add(key);
       }
-      r.projets = [...keys]; r.statut = statutCalc(r.statutStocke, r.projets.length);
+      r.projets = [...keys]; r.statut = statutCalc(r.manuel, r.projets.length);
       keys.forEach(k => projets.get(k).results.push(r)); results.push(r);
     }
   }
@@ -1401,7 +1425,7 @@ async function syncStatuts(keys){
   const acts = [];
   new Set(keys).forEach(k => {
     const [sid, rs] = k.split('|'), r = S.pv.results.find(x => x.strat.id === sid && x.id === +rs);
-    if (!r || !r.statutCol || statutManuel(r.statutStocke)) return;
+    if (!r || !r.statutCol || r.manuel) return;
     const st = statutCalc('', r.projets.length);
     if (st === r.statutStocke) return;
     const f = {[r.statutCol]: st};
