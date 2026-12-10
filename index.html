@@ -1174,7 +1174,7 @@ function buildPdf(ctx, jsPDF){
   // Colonne « Projets / actions liés » : une ligne par projet (pastille de statut, libellé tronqué, barre, %)
   const LW = 86, LPAD = 1.6, LDOT = 2.6, LRIGHT = 21, LFS = 7.5;
   doc.setFont('helvetica', 'normal'); doc.setFontSize(LFS);
-  const linksOf = {}, rowOf = {};
+  const linksOf = new Map(), rowOf = {}, drawn = new Map();  // drawn : lignes de liens déjà dessinées par ligne (rangées coupées entre deux pages)
   const body = [];
   ctx.byObj.forEach((o, oi) => {
     headerOf[body.length] = oi;
@@ -1182,9 +1182,10 @@ function buildPdf(ctx, jsPDF){
       styles: {fillColor: expRgb(EXP.accentSoft), textColor: expRgb(EXP.accent), fontStyle: 'bold'}}]);
     o.rows.forEach(r => {
       const ls = r.links.map(l => ({...l, lines: doc.splitTextToSize(T(l.label), LW - 2 * LPAD - LDOT - (l.pct === undefined ? 0 : LRIGHT))}));
-      linksOf[body.length] = ls; rowOf[body.length] = r;
-      body.push([T(r.resultat), r.priorite || '-', T(r.groupement || '-'), r.statut,
-        ls.flatMap(l => l.lines).join('\n'), T(expComTxt(r))]);
+      const line = [T(r.resultat), r.priorite || '-', T(r.groupement || '-'), r.statut,
+        ls.flatMap(l => l.lines).join('\n'), T(expComTxt(r))];
+      linksOf.set(line, ls); rowOf[body.length] = r;  // clé = ligne brute, conservée quand une rangée est coupée entre deux pages
+      body.push(line);
     });
   });
   doc.autoTable({
@@ -1195,21 +1196,32 @@ function buildPdf(ctx, jsPDF){
     headStyles: {fillColor: expRgb(EXP.accent), textColor: [255, 255, 255], fontStyle: 'bold'},
     columnStyles: {0: {cellWidth: 82}, 1: {cellWidth: 11, halign: 'center', fontStyle: 'bold'}, 2: {cellWidth: 16}, 3: {cellWidth: 17, halign: 'center', fontStyle: 'bold'},
                    4: {cellWidth: LW}, 5: {cellWidth: 'auto'}},
-    willDrawCell: d => { if (d.section === 'body' && d.column.index === 4 && linksOf[d.row.index]) d.cell.text = []; },
+    rowPageBreak: 'avoid',  // une rangée n'est coupée entre deux pages que si elle dépasse une page entière
+    willDrawCell: d => {
+      if (d.section === 'body' && d.column.index === 4 && linksOf.has(d.row.raw)){
+        d.cell.portion = d.cell.text.length;  // lignes attribuées à ce morceau de page
+        d.cell.text = [];
+      }
+    },
     didDrawCell: d => {
-      const ls = d.section === 'body' && d.column.index === 4 ? linksOf[d.row.index] : null;
+      const ls = d.section === 'body' && d.column.index === 4 ? linksOf.get(d.row.raw) : null;
       if (ls && ls.length){
         const fs = LFS / doc.internal.scaleFactor, lh = fs * doc.getLineHeightFactor();
         const x0 = d.cell.x + LPAD, xr = d.cell.x + d.cell.width - LPAD;
         doc.setFontSize(LFS);
-        const nl = ls.reduce((n, l) => n + l.lines.length, 0), top2 = d.cell.y + (d.cell.height - nl * lh) / 2;
-        let li = 0;
-        ls.forEach(l => {
-          const cy = top2 + (li + 0.5) * lh, base = cy + fs * 0.35, hex = expLienAv(l);
-          color('setFillColor', hex); doc.circle(x0 + 0.9, cy, 0.9, 'F');
+        // rangée coupée entre deux pages : on ne dessine que les lignes de ce morceau
+        const total = ls.reduce((n, l) => n + l.lines.length, 0);
+        const from = drawn.get(d.row.raw) || 0, nb = d.cell.portion ?? total;
+        drawn.set(d.row.raw, from + nb);
+        const items = []; let k = 0;
+        ls.forEach(l => l.lines.forEach((t, j) => { if (k >= from && k < from + nb) items.push({l, t, first: j === 0}); k++; }));
+        const top2 = d.cell.y + Math.max(LPAD, (d.cell.height - items.length * lh) / 2);  // jamais au-dessus de la cellule
+        items.forEach(({l, t, first}, i) => {
+          const cy = top2 + (i + 0.5) * lh, base = cy + fs * 0.35, hex = expLienAv(l);
           doc.setFont('helvetica', 'normal'); color('setTextColor', l.pct === undefined ? EXP.muted : EXP.ink);
-          l.lines.forEach((t, j) => doc.text(t, x0 + LDOT, base + j * lh));
-          li += l.lines.length;
+          doc.text(t, x0 + LDOT, base);
+          if (!first) return;  // pastille, barre et % sur la 1re ligne du libellé seulement
+          color('setFillColor', hex); doc.circle(x0 + 0.9, cy, 0.9, 'F');
           if (l.pct === undefined) return;  // lien en texte libre : non suivi
           if (typeof l.pct !== 'number'){ color('setTextColor', EXP.muted); doc.text('n.r.', xr, base, {align: 'right'}); return; }
           doc.setFont('helvetica', 'bold'); color('setTextColor', EXP.ink); doc.text(T(expPct(l.pct)), xr, base, {align: 'right'});
