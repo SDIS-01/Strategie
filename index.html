@@ -264,6 +264,7 @@ label.f[hidden]{display:none}
     </nav>
     <button class="refresh" id="refresh" title="Relire les données">Actualiser</button>
     <button class="refresh" id="expBtn" title="Exporter la stratégie affichée, filtres compris">Exporter en PDF</button>
+    <button class="refresh" id="xlsBtn" title="Exporter la stratégie affichée au format du tableau CODIR, filtres compris">Exporter en Excel</button>
   </div>
   <div class="filters">
     <button class="chip P1" data-prio="P1" aria-pressed="false">P1</button>
@@ -1286,7 +1287,8 @@ function buildPdf(ctx, jsPDF){
 /* ---------- export : chargement des bibliothèques et déclenchement ---------- */
 const LIBS = {
   jspdf: 'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js',
-  autotable: 'https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js'
+  autotable: 'https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js',
+  exceljs: ['https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js', 'https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js']
 };
 const loaded = {};
 const loadScript = url => loaded[url] = loaded[url] || new Promise((ok, ko) => {
@@ -1326,6 +1328,89 @@ async function runExport(){
   finally { btn.disabled = false; btn.textContent = label; }
 }
 $('#expBtn').addEventListener('click', runExport);
+
+/* ---------- export Excel au format du tableau CODIR (SDACR_CODIR) ---------- */
+const XLS = {red: 'FFC0504D', grey: 'FFEEEEEE', p1: 'FFFFFFD7', violet: 'FF55308D', font: 'Tahoma', size: 14};
+// largeurs de colonnes du modèle (A à I)
+const XLS_W = [18.7, 19, 61.9, 54.4, 18.2, 14, 16, 47.3, 40];
+function buildXlsx(ctx, ExcelJS){
+  const wb = new ExcelJS.Workbook(), name = ctx.strat.label.replace(/[\\/?*[\]:]/g, '-').slice(0, 31);
+  const ws = wb.addWorksheet(name, {
+    views: [{state: 'frozen', ySplit: 3}],
+    pageSetup: {paperSize: 8, orientation: 'portrait', fitToPage: true, fitToWidth: 1, fitToHeight: 0,
+                margins: {left: 0.39, right: 0.39, top: 0.39, bottom: 0.39, header: 0.2, footer: 0.2}, printTitlesRow: '1:3'}
+  });
+  ws.columns = XLS_W.map(w => ({width: w}));
+  const thin = {style: 'thin', color: {argb: 'FF000000'}}, box = {top: thin, left: thin, bottom: thin, right: thin};
+  const font = (o = {}) => ({name: XLS.font, size: XLS.size, color: {argb: 'FF000000'}, ...o});
+  const fill = argb => ({type: 'pattern', pattern: 'solid', fgColor: {argb}});
+  const al = (h, o = {}) => ({horizontal: h, vertical: 'middle', wrapText: true, ...o});
+  const style = (rg, st) => { const [a, b] = rg.split(':'), c1 = ws.getCell(a), c2 = ws.getCell(b || a);
+    for (let r = c1.row; r <= c2.row; r++) for (let c = c1.col; c <= c2.col; c++) Object.assign(ws.getCell(r, c), st); };
+  // estimation de la hauteur de ligne (Tahoma 14 : environ 1,45 unité de largeur par caractère)
+  const lines = (txt, w) => String(txt ?? '').split('\n').reduce((n, l) => n + Math.max(1, Math.ceil(l.length / Math.max(1, (w - 1) / 1.45))), 0);
+  const height = cells => Math.max(18.5, Math.max(...cells.map(([t, w]) => lines(t, w))) * 18 + 6);
+
+  // ligne 1 : titres
+  const t = ctx.strat;
+  ws.getCell('A1').value = `Orientations stratégiques du ${CONFIG.nomsTypes[t.type] || t.type} ${t.start} – ${t.end}`;
+  ws.getCell('E1').value = 'Phase 1 : CODIR';
+  ws.mergeCells('A1:C1'); ws.mergeCells('E1:I1');
+  style('A1:I1', {font: font({size: 16, bold: true, color: {argb: XLS.red}}), alignment: al('center', {wrapText: false})});
+  style('E1:I1', {border: box});
+  ws.getRow(1).height = 22;
+  // lignes 2-3 : en-têtes
+  const H = ['ID_Objectif', 'ID_Sous Objectif', 'Résultat_Attendu', 'Reformulation', 'Impact pour\n le SDIS 01', 'Facile à atteindre', 'Groupement pilote', 'Projet_Action', 'MEC 2023'];
+  H.forEach((h, i) => ws.getCell(2, i + 1).value = h);
+  ws.getCell('E3').value = 'P1 - P2 - P3'; ws.getCell('F3').value = 'Oui/Non';
+  ['A', 'B', 'C', 'D', 'G', 'H', 'I'].forEach(c => ws.mergeCells(`${c}2:${c}3`));
+  style('A2:I3', {font: font({bold: true}), alignment: al('center'), border: box});
+  ws.getCell('D2').font = font({bold: true, color: {argb: XLS.violet}});
+  ws.getRow(2).height = 36; ws.getRow(3).height = 18.5;
+
+  let r = 4;
+  ctx.byObj.forEach(o => {
+    // orientation : bandeau rouge sur toute la largeur
+    ws.getCell(r, 1).value = o.name; ws.mergeCells(r, 1, r, 9);
+    style(`A${r}:I${r}`, {font: font({bold: true, color: {argb: 'FFFFFFFF'}}), fill: fill(XLS.red), alignment: al('left'), border: box});
+    ws.getRow(r).height = height([[o.name, XLS_W.reduce((a, b) => a + b, 0)]]); r++;
+    for (const [so, sRows] of groupBy(o.rows, x => x.sousObjectif)){
+      // sous-objectif : bandeau gris en B:C
+      ws.getCell(r, 2).value = so; ws.mergeCells(r, 2, r, 3);
+      style(`A${r}:I${r}`, {border: box});
+      style(`B${r}:C${r}`, {font: font({bold: true}), fill: fill(XLS.grey), alignment: al('left')});
+      ws.getRow(r).height = height([[so, XLS_W[1] + XLS_W[2]]]); r++;
+      sRows.forEach(x => {
+        const proj = x.links.map(l => l.label).join('\n\n');
+        const vals = ['', '', x.resultat, x.reformulation || '', x.priorite || '', x.facile || '', x.groupement || '', proj, ''];
+        vals.forEach((v, i) => ws.getCell(r, i + 1).value = v);
+        style(`A${r}:I${r}`, {font: font(), border: box, alignment: al('center')});
+        ['C', 'H', 'I'].forEach(c => ws.getCell(c + r).alignment = al('left'));
+        ws.getCell('D' + r).font = font({color: {argb: XLS.violet}});
+        if (x.priorite === 'P1') ws.getCell('E' + r).fill = fill(XLS.p1);
+        ws.getRow(r).height = height(vals.map((v, i) => [v, XLS_W[i]]));
+        r++;
+      });
+    }
+  });
+  return wb;
+}
+async function loadAny(urls){
+  let err; for (const u of urls){ try { await loadScript(u); return; } catch(e){ err = e; } } throw err;
+}
+async function runXlsx(){
+  const btn = $('#xlsBtn'), label = btn.textContent, ctx = exportCtx();
+  if (!ctx.rows.length){ alert('Aucun résultat attendu à exporter avec les filtres actuels.'); return; }
+  btn.disabled = true; btn.textContent = 'Export en cours…';
+  try {
+    await loadAny(LIBS.exceljs);
+    const buf = await buildXlsx(ctx, window.ExcelJS).xlsx.writeBuffer();
+    download(new Blob([buf], {type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}),
+      `${ctx.strat.type}_CODIR_${ctx.date.toISOString().slice(0, 10)}.xlsx`);
+  } catch(e){ alert("L'export Excel a échoué : " + (e.message || e)); }
+  finally { btn.disabled = false; btn.textContent = label; }
+}
+$('#xlsBtn').addEventListener('click', runXlsx);
 
 /* =========================================================
    VUE PAR PROJET : lecture inversée des liens résultat attendu → projet/action,
@@ -1710,7 +1795,7 @@ function setView(v){
   document.querySelectorAll('.tab').forEach(t => t.setAttribute('aria-selected', t.dataset.view === v));
   document.querySelectorAll('.view').forEach(s => s.classList.toggle('active', s.id === 'v-' + v));
   // la vue par projet a ses propres filtres et couvre toutes les stratégies
-  $('.filters').hidden = v === 'projets'; $('#expBtn').hidden = v === 'projets'; $('#strat').hidden = v === 'projets';
+  $('.filters').hidden = v === 'projets'; $('#expBtn').hidden = v === 'projets'; $('#xlsBtn').hidden = v === 'projets'; $('#strat').hidden = v === 'projets';
   render();
 }
 function selectRow(id, openEdit){
