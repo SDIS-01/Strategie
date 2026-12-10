@@ -279,7 +279,6 @@ label.f[hidden]{display:none}
     <select id="fSt" aria-label="Statut"></select>
     <input id="fTxt" type="search" placeholder="Rechercher…" aria-label="Rechercher">
     <button class="reset" id="reset">Réinitialiser</button>
-    <span class="count" id="count"></span>
   </div>
 </header>
 
@@ -714,7 +713,6 @@ function filtered(){
 /* ---------- rendu ---------- */
 function render(){
   const rows = filtered();
-  $('#count').textContent = `${rows.length} / ${S.rows.length} résultats attendus`;
   if (S.view === 'pilotage') renderPilotage(rows);
   if (S.view === 'matrice') renderMatrice(rows);
   if (S.view === 'saisie') renderSaisie(rows);
